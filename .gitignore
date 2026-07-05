@@ -1,0 +1,11 @@
+# Build output
+bin/
+obj/
+
+# Runtime-generated config (written next to the exe on first run)
+config.ini
+
+# IDE / OS
+.vs/
+*.user
+Thumbs.db
