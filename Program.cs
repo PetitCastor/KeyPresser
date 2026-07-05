@@ -34,15 +34,27 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private bool _paused;
 
+    // Config schema: single source of truth for keys, comments and defaults.
+    // Used both to generate a fresh config.ini and to self-heal an old one.
+    private static readonly (string Key, string Comment, string Default)[] Schema =
+    {
+        ("Key", "; Key = single character or name (F1-F24, SPACE, ENTER, TAB, arrows, etc.)", DefaultKey),
+        ("IntervalSeconds", "; Seconds between presses", DefaultIntervalSeconds.ToString()),
+        ("HoldMs", "; How long to hold the key down, milliseconds (Star Citizen needs ~100)", DefaultHoldMs.ToString()),
+        ("TargetProcess", "; Optional process to focus before pressing (e.g. StarCitizen). Blank = active window.", ""),
+    };
+
     private string _configPath = "";
     private string _keyName = DefaultKey;
     private ushort _vk;
     private int _intervalSeconds = DefaultIntervalSeconds;
     private int _holdMs = DefaultHoldMs;
+    private string _targetProcess = "";
 
     private DateTime? _lastTriggerUtc;
     private DateTime _nextTriggerUtc;
     private int _flashTicksRemaining;
+    private int _sendInFlight; // 0/1 guard so overlapping holds cannot stack (Interlocked)
 
     // Last icon state actually drawn, so Tick can skip redundant GDI work.
     private int _drawnSweepDegrees = -1;
@@ -89,49 +101,9 @@ internal sealed class TrayAppContext : ApplicationContext
     private void LoadConfig()
     {
         _configPath = Path.Combine(AppContext.BaseDirectory, "config.ini");
+        var values = ReadOrCreateConfig();
 
-        if (!File.Exists(_configPath))
-        {
-            File.WriteAllLines(_configPath, new[]
-            {
-                "; Key = single character or name (F1-F24, SPACE, ENTER, TAB, etc.)",
-                "Key=W",
-                "; Interval in seconds between presses",
-                "IntervalSeconds=300",
-                "; How long to hold the key down, milliseconds (Star Citizen needs ~100)",
-                "HoldMs=100"
-            });
-        }
-
-        string keyName = DefaultKey;
-        int intervalSeconds = DefaultIntervalSeconds;
-        int holdMs = DefaultHoldMs;
-
-        foreach (var rawLine in File.ReadAllLines(_configPath))
-        {
-            var line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith(';') || line.StartsWith('#')) continue;
-
-            var parts = line.Split('=', 2);
-            if (parts.Length != 2) continue;
-
-            var name = parts[0].Trim();
-            var value = parts[1].Trim();
-
-            if (name.Equals("Key", StringComparison.OrdinalIgnoreCase))
-                keyName = value;
-            else if (name.Equals("IntervalSeconds", StringComparison.OrdinalIgnoreCase))
-            {
-                if (int.TryParse(value, out var parsed) && parsed > 0)
-                    intervalSeconds = parsed;
-            }
-            else if (name.Equals("HoldMs", StringComparison.OrdinalIgnoreCase))
-            {
-                if (int.TryParse(value, out var parsedHold) && parsedHold >= 0)
-                    holdMs = parsedHold;
-            }
-        }
-
+        var keyName = values["Key"];
         if (!KeyMap.TryGetVirtualKey(keyName, out var vk))
         {
             keyName = DefaultKey;
@@ -140,10 +112,44 @@ internal sealed class TrayAppContext : ApplicationContext
 
         _keyName = keyName;
         _vk = vk;
-        _intervalSeconds = intervalSeconds;
-        _holdMs = holdMs;
+        _intervalSeconds = ParseInt(values["IntervalSeconds"], DefaultIntervalSeconds, min: 1);
+        _holdMs = ParseInt(values["HoldMs"], DefaultHoldMs, min: 0);
+        _targetProcess = values["TargetProcess"].Trim();
         ResetCountdown();
     }
+
+    // Reads config.ini into a key/value map, creating it (or appending any keys
+    // added in newer versions) so every Schema entry is always present.
+    private Dictionary<string, string> ReadOrCreateConfig()
+    {
+        if (!File.Exists(_configPath))
+            File.WriteAllLines(_configPath, Schema.SelectMany(ToLines));
+
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawLine in File.ReadAllLines(_configPath))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line[0] is ';' or '#') continue;
+
+            var sep = line.IndexOf('=');
+            if (sep <= 0) continue;
+            values[line[..sep].Trim()] = line[(sep + 1)..].Trim();
+        }
+
+        var missing = Schema.Where(s => !values.ContainsKey(s.Key)).ToArray();
+        if (missing.Length > 0)
+        {
+            File.AppendAllLines(_configPath, missing.SelectMany(ToLines));
+            foreach (var s in missing) values[s.Key] = s.Default;
+        }
+        return values;
+
+        static IEnumerable<string> ToLines((string Key, string Comment, string Default) s)
+            => new[] { s.Comment, $"{s.Key}={s.Default}" };
+    }
+
+    private static int ParseInt(string value, int fallback, int min)
+        => int.TryParse(value, out var v) && v >= min ? v : fallback;
 
     private void ResetCountdown()
     {
@@ -202,15 +208,33 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void SendKeyAndReset()
     {
-        // SendKey sleeps for the hold duration; run it off the UI thread so the
-        // tray menu and animation stay responsive while the key is held.
-        var vk = _vk;
-        var holdMs = _holdMs;
-        Task.Run(() => NativeMethods.SendKey(vk, holdMs));
-
         _lastTriggerUtc = DateTime.UtcNow;
         ResetCountdown();
         _flashTicksRemaining = 5;
+
+        // Skip if a previous hold is still in flight (only possible with a very
+        // short interval); prevents overlapping presses from stacking.
+        if (Interlocked.CompareExchange(ref _sendInFlight, 1, 0) != 0)
+            return;
+
+        // The send sleeps for the hold duration, so run it off the UI thread to
+        // keep the tray responsive. Optionally focus the game window first.
+        var vk = _vk;
+        var holdMs = _holdMs;
+        var target = _targetProcess;
+        Task.Run(() =>
+        {
+            try
+            {
+                if (target.Length > 0)
+                    NativeMethods.FocusProcessWindow(target);
+                NativeMethods.SendKey(vk, holdMs);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _sendInFlight, 0);
+            }
+        });
     }
 
     private static string FormatSeconds(double seconds)
@@ -382,11 +406,34 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    // Brings the named process's main window to the foreground so the injected
+    // key lands in it. Lets the presser work while the game is not focused.
+    // Best-effort: SetForegroundWindow can be refused by the OS; the caller
+    // sends regardless. processName is the .exe name without extension.
+    public static void FocusProcessWindow(string processName)
+    {
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(processName))
+        {
+            using (p)
+            {
+                if (p.MainWindowHandle == IntPtr.Zero) continue;
+                SetForegroundWindow(p.MainWindowHandle);
+                Thread.Sleep(50); // let focus settle before the key is sent
+                return;
+            }
+        }
+    }
+
     public static void SendKey(ushort vk, int holdMs)
     {
         // Send by hardware scan code, not virtual key. Games (Star Citizen)
         // that read raw/DirectInput ignore VK-only injects but honor scan codes.
         var scan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
+        if (scan == 0) return; // no scan-code mapping for this key; nothing to send
+
         var baseFlags = KEYEVENTF_SCANCODE | (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
 
         // Star Citizen ignores a same-tick down+up. Hold the key for holdMs so
