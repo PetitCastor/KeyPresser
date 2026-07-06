@@ -10,6 +10,7 @@ It sends real hardware scan codes (not VK messages), held down for a few ms — 
 
 ## Use
 
+0. [Download KeyPresser.exe](https://github.com/MathieuPaul/KeyPresser/releases/latest/download/KeyPresser.exe) — no build needed.
 1. Run `KeyPresser.exe`. It lives in your system tray — look for the little ring icon.
 2. First run drops a `config.ini` next to the exe:
    ```ini
