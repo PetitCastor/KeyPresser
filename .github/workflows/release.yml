@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
@@ -28,9 +30,10 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}" -replace '^v', ''
           } else {
-            $version = "0.0.0-dev"
+            $version = "1.0.${{ github.run_number }}"
           }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=v$version" >> $env:GITHUB_OUTPUT
 
       - name: Publish
         run: >
@@ -40,8 +43,8 @@ jobs:
           -p:Version=${{ steps.version.outputs.version }}
 
       - name: Create GitHub release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
           files: publish/KeyPresser.exe
           generate_release_notes: true
