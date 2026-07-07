@@ -100,7 +100,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void LoadConfig()
     {
-        _configPath = Path.Combine(AppContext.BaseDirectory, "config.ini");
+        _configPath = GetConfigPath();
         var values = ReadOrCreateConfig();
 
         var keyName = values["Key"];
@@ -116,6 +116,17 @@ internal sealed class TrayAppContext : ApplicationContext
         _holdMs = ParseInt(values["HoldMs"], DefaultHoldMs, min: 0);
         _targetProcess = values["TargetProcess"].Trim();
         ResetCountdown();
+    }
+
+    // Config lives in %LOCALAPPDATA%\KeyPresser so it is writable without admin
+    // rights, regardless of where the exe is installed (e.g. Program Files).
+    private static string GetConfigPath()
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KeyPresser");
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, "config.ini");
     }
 
     // Reads config.ini into a key/value map, creating it (or appending any keys

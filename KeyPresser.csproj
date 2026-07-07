@@ -13,6 +13,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>KeyPresser</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>KeyPresser.ico</ApplicationIcon>
   </PropertyGroup>
 
 </Project>
