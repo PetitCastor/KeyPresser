@@ -32,7 +32,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _pauseItem;
     private readonly System.Windows.Forms.Timer _animTimer;
 
-    private bool _paused;
+    private bool _paused = true;
 
     // Config schema: single source of truth for keys, comments and defaults.
     // Used both to generate a fresh config.ini and to self-heal an old one.
@@ -65,7 +65,7 @@ internal sealed class TrayAppContext : ApplicationContext
         LoadConfig();
 
         _statusItem = new ToolStripMenuItem("Starting...") { Enabled = false };
-        _pauseItem = new ToolStripMenuItem("Pause", null, (_, _) => TogglePause());
+        _pauseItem = new ToolStripMenuItem(_paused ? "Resume" : "Pause", null, (_, _) => TogglePause());
         var triggerNowItem = new ToolStripMenuItem("Trigger now", null, (_, _) => TriggerNow());
         var reloadItem = new ToolStripMenuItem("Reload config", null, (_, _) => LoadConfig());
         var openFolderItem = new ToolStripMenuItem("Open config folder", null, (_, _) => OpenConfigFolder());
