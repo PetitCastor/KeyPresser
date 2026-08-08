@@ -10,6 +10,14 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        // This app runs elevated (see app.manifest). UIPI drops broadcasts sent
+        // from lower-integrity processes, and explorer.exe broadcasts the
+        // "TaskbarCreated" message at medium integrity when it restarts. Without
+        // this filter the message never arrives, the tray icon is never re-added,
+        // and the app keeps running with no icon at all. Must run before any
+        // window is created; the filter is process-wide.
+        NativeMethods.AllowTaskbarCreatedMessage();
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new TrayAppContext());
@@ -31,8 +39,19 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _pauseItem;
     private readonly System.Windows.Forms.Timer _animTimer;
+    private readonly TaskbarCreatedWindow _taskbarWatcher;
 
     private bool _paused = true;
+
+    // Handle of the shell's tray host window as of the last check. A change
+    // (including zero -> non-zero) means explorer restarted, or finally came up,
+    // and our icon needs re-adding. Polled as a backstop for the broadcast.
+    private IntPtr _lastTrayWnd;
+    private int _trayCheckTicks;
+    private int _readdRetriesLeft;
+
+    // NotifyIcon starts out holding a shared static icon we must not dispose.
+    private bool _ownsIcon;
 
     // Config schema: single source of truth for keys, comments and defaults.
     // Used both to generate a fresh config.ini and to self-heal an old one.
@@ -81,6 +100,10 @@ internal sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
 
+        // Record the shell state before adding the icon, so CheckTrayHost only
+        // fires on an actual change from here on.
+        _lastTrayWnd = NativeMethods.FindTrayWindow();
+
         _trayIcon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
@@ -89,6 +112,11 @@ internal sealed class TrayAppContext : ApplicationContext
             Text = "KeyPresser"
         };
 
+        // Instant recovery path: explorer broadcasts "TaskbarCreated" once its
+        // tray is ready. WinForms' own handling of it is unreliable for us, so
+        // we listen ourselves. CheckTrayHost is the slower backstop.
+        _taskbarWatcher = new TaskbarCreatedWindow(OnShellRestarted);
+
         ResetCountdown();
 
         _animTimer = new System.Windows.Forms.Timer { Interval = 100 };
@@ -96,6 +124,53 @@ internal sealed class TrayAppContext : ApplicationContext
         _animTimer.Start();
 
         Tick();
+    }
+
+    // The shell is back. Re-add immediately, then again on the next few ticks:
+    // the tray can still refuse an icon for a second or two after it announces
+    // itself, and a silently dropped add would otherwise be permanent.
+    private void OnShellRestarted()
+    {
+        _readdRetriesLeft = 3;
+        ReaddTrayIcon();
+    }
+
+    // Re-adds the tray icon after the shell has been restarted. Shell_NotifyIcon
+    // state is lost with the old explorer, so the icon must be deleted and added
+    // again: assigning Visible = true alone is a no-op when the property is
+    // already true.
+    private void ReaddTrayIcon()
+    {
+        try
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Visible = true;
+
+            // Force the next UpdateIcon to redraw rather than short-circuiting on
+            // its cache, in case the icon handle did not survive the re-add. The
+            // timer tick refreshes tooltip and status text right after.
+            _drawnSweepDegrees = -1;
+            _drawnFlash = false;
+        }
+        catch (Exception)
+        {
+            // A failed re-add must not kill the timer or the message loop; the
+            // next CheckTrayHost transition will try again.
+        }
+    }
+
+    // Backstop for ReaddTrayIcon: if the broadcast is missed for any reason, a
+    // changed tray host handle still tells us the shell was replaced. Also
+    // covers the logon race where the shell was not up yet when we started.
+    private void CheckTrayHost()
+    {
+        var hwnd = NativeMethods.FindTrayWindow();
+        if (hwnd == _lastTrayWnd) return;
+
+        _lastTrayWnd = hwnd;
+        if (hwnd == IntPtr.Zero) return; // shell is down; re-add when it returns
+
+        OnShellRestarted();
     }
 
     private void LoadConfig()
@@ -184,6 +259,22 @@ internal sealed class TrayAppContext : ApplicationContext
     private void Tick()
     {
         var now = DateTime.UtcNow;
+
+        // ~1x/sec, not every 100ms tick: FindWindow is cheap but not free.
+        if (++_trayCheckTicks >= 10)
+        {
+            _trayCheckTicks = 0;
+
+            // Retries run before the check so a restart detected on this tick
+            // does not also re-add twice in the same tick.
+            if (_readdRetriesLeft > 0)
+            {
+                _readdRetriesLeft--;
+                ReaddTrayIcon();
+            }
+
+            CheckTrayHost();
+        }
 
         if (_paused)
         {
@@ -300,7 +391,11 @@ internal sealed class TrayAppContext : ApplicationContext
             NativeMethods.DestroyIcon(hIcon);
         }
 
-        oldIcon?.Dispose();
+        // Only icons we drew ourselves may be disposed: the first one is the
+        // process-wide cached SystemIcons.Application, and disposing that breaks
+        // it for every later use in this process.
+        if (_ownsIcon) oldIcon?.Dispose();
+        _ownsIcon = true;
     }
 
     private void OpenConfigFolder()
@@ -311,9 +406,46 @@ internal sealed class TrayAppContext : ApplicationContext
     private void ExitApp()
     {
         _animTimer.Stop();
+        _taskbarWatcher.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         Application.Exit();
+    }
+
+    // Receives the shell's "TaskbarCreated" broadcast. Must be a real top-level
+    // window: HWND_BROADCAST does not reach message-only windows. Never shown -
+    // no WS_VISIBLE, and WS_EX_TOOLWINDOW keeps it out of alt-tab.
+    private sealed class TaskbarCreatedWindow : NativeWindow, IDisposable
+    {
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        private readonly Action _onTaskbarCreated;
+
+        public TaskbarCreatedWindow(Action onTaskbarCreated)
+        {
+            _onTaskbarCreated = onTaskbarCreated;
+            CreateHandle(new CreateParams
+            {
+                Caption = "KeyPresserTaskbarWatcher",
+                Style = 0,
+                ExStyle = WS_EX_TOOLWINDOW,
+                X = 0,
+                Y = 0,
+                Width = 0,
+                Height = 0,
+                Parent = IntPtr.Zero,
+            });
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (NativeMethods.WmTaskbarCreated != 0 && (uint)m.Msg == NativeMethods.WmTaskbarCreated)
+                _onTaskbarCreated();
+
+            base.WndProc(ref m);
+        }
+
+        public void Dispose() => DestroyHandle();
     }
 }
 
@@ -416,6 +548,34 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ChangeWindowMessageFilter(uint message, uint dwFlag);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
+    private const uint MSGFLT_ADD = 1;
+
+    // The shell broadcasts this to every top-level window once its tray is ready
+    // to take icons again. Zero means registration failed, in which case the
+    // polled tray-host check is the only recovery path.
+    public static readonly uint WmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+
+    // Lets the "TaskbarCreated" broadcast past UIPI's integrity-level filter.
+    // Needed because this process runs elevated while explorer, which sends it,
+    // does not. Process-wide, and applies to windows created after this call.
+    public static void AllowTaskbarCreatedMessage()
+    {
+        if (WmTaskbarCreated != 0)
+            ChangeWindowMessageFilter(WmTaskbarCreated, MSGFLT_ADD);
+    }
+
+    // The shell's tray host window. Its handle changes when explorer restarts.
+    public static IntPtr FindTrayWindow() => FindWindow("Shell_TrayWnd", null);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
